@@ -33,6 +33,19 @@ void log_info_line(std::string_view text)
 
 namespace minco_controller {
 
+// 分段调试日志：每个调用点独立 1 Hz 节流，用于定位控制线程卡在哪个阶段。
+// 仅在 FollowPath.debug_trace=true 时输出。
+#define MINCO_TRACE(stage)                                                                     \
+  do {                                                                                         \
+    if (debug_trace_) {                                                                        \
+      auto trace_node = node_.lock();                                                          \
+      if (trace_node) {                                                                        \
+        RCLCPP_WARN_THROTTLE(                                                                  \
+          logger_, *trace_node->get_clock(), 1000, "[MincoMpc][trace] %s", stage);             \
+      }                                                                                        \
+    }                                                                                          \
+  } while (0)
+
 MincoMpcController::~MincoMpcController()
 {
   mpc_perf_monitor_.close();
@@ -212,6 +225,10 @@ void MincoMpcController::configure(const rclcpp_lifecycle::LifecycleNode::WeakPt
   node->get_parameter(name + ".control_delay_compensation", control_delay_compensation_);
   node->get_parameter(name + ".use_small_gyro_mode", use_small_gyro_mode_);
 
+  nav2_util::declare_parameter_if_not_declared(
+    node, name + ".debug_trace", rclcpp::ParameterValue(false));
+  node->get_parameter(name + ".debug_trace", debug_trace_);
+
   node->get_parameter(name + ".use_acc_constraints", mpc_config_.use_acc_constraints);
   node->get_parameter(name + ".ax_min", mpc_config_.ax_min);
   node->get_parameter(name + ".ax_max", mpc_config_.ax_max);
@@ -350,10 +367,12 @@ void MincoMpcController::deactivate()
 
 void MincoMpcController::setPlan(const nav_msgs::msg::Path & path)
 {
+  MINCO_TRACE("setPlan: enter");
   {
     std::lock_guard<std::mutex> lk(plan_mtx_);
     global_plan_ = path;
   }
+  MINCO_TRACE("setPlan: plan copied");
 
   if (path.poses.empty()) {
     return;
@@ -385,6 +404,8 @@ void MincoMpcController::setPlan(const nav_msgs::msg::Path & path)
     }
   }
 
+  MINCO_TRACE(goal_changed ? "setPlan: goal changed" : "setPlan: same goal");
+
   // 立即发一帧空路径，让 RViz 上的历史轨迹马上消失，不用等下一次 1 Hz 发布。
   if (goal_changed && mpc_real_path_pub_ && mpc_real_path_pub_->get_subscription_count() > 0) {
     nav_msgs::msg::Path clear_msg;
@@ -395,6 +416,7 @@ void MincoMpcController::setPlan(const nav_msgs::msg::Path & path)
     }
     mpc_real_path_pub_->publish(clear_msg);
   }
+  MINCO_TRACE("setPlan: done");
 }
 
 void MincoMpcController::setSpeedLimit(const double & speed_limit, const bool & percentage)
@@ -434,6 +456,7 @@ void MincoMpcController::onOdom(const nav_msgs::msg::Odometry::SharedPtr msg)
 bool MincoMpcController::transformPathToOdom(const ros_interfaces::msg::MpcPositionCommand::SharedPtr & opt,
   std::vector<ros_interfaces::msg::PositionCommand> & out_cmds) const
 {
+  MINCO_TRACE("tf: enter");
   std::string source_frame = opt->header.frame_id;
   if (source_frame.empty()) {
     source_frame = map_frame_;
@@ -460,8 +483,10 @@ bool MincoMpcController::transformPathToOdom(const ros_interfaces::msg::MpcPosit
 
   // 如果坐标系不同，尝试进行转换
   try {
+    MINCO_TRACE("tf: before lookup");
     geometry_msgs::msg::TransformStamped transform =
       tf_->lookupTransform(target_frame, source_frame, tf2::TimePointZero);
+    MINCO_TRACE("tf: after lookup");
 
     out_cmds = opt->cmds;
     for (auto & cmd : out_cmds) {
@@ -501,12 +526,14 @@ bool MincoMpcController::transformPathToOdom(const ros_interfaces::msg::MpcPosit
   } catch (tf2::TransformException & ex) {
     return false;
   }
+  MINCO_TRACE("tf: done");
   return true;
 }
 
 bool MincoMpcController::buildReferenceFromOptPath(
   const State & curr, std::vector<ReferencePoint> & out_ref) const
 {
+  MINCO_TRACE("buildRef: enter");
   auto node = node_.lock();
   if (!node) {
     return false;
@@ -534,9 +561,11 @@ bool MincoMpcController::buildReferenceFromOptPath(
 
   // 坐标系转换处理
   std::vector<ros_interfaces::msg::PositionCommand> cmds;
+  MINCO_TRACE("buildRef: before transform");
   if (!transformPathToOdom(opt, cmds)) {
     return false;
   }
+  MINCO_TRACE("buildRef: after transform");
 
   const size_t n_cmds = cmds.size();
   const double planner_dt = 1.0 / mpc_config_.planner_freq;
@@ -547,6 +576,7 @@ bool MincoMpcController::buildReferenceFromOptPath(
   // 最近点搜索（基于最小欧式距离），并计算更精确的最近点投影索引
   size_t best_idx = 0;
   double best_d2 = std::numeric_limits<double>::infinity();
+  MINCO_TRACE("buildRef: before nearest");
   for (size_t i = 0; i < n_cmds; ++i) {
     const double dx = cmds[i].position.x - curr.x;
     const double dy = cmds[i].position.y - curr.y;
@@ -556,6 +586,8 @@ bool MincoMpcController::buildReferenceFromOptPath(
       best_idx = i;
     }
   }
+
+  MINCO_TRACE("buildRef: after nearest");
 
   double nearest_idx_float = static_cast<double>(best_idx);
 
@@ -676,11 +708,15 @@ bool MincoMpcController::buildReferenceFromOptPath(
       out_ref[i].yaw = out_ref[i - 1].yaw + d_yaw;
     }
   }
+  MINCO_TRACE("buildRef: done");
   return true;
 }
 
 void MincoMpcController::applyGravityCompensation(
-  const nav_msgs::msg::Odometry::SharedPtr & odom, double & vx, double & vy)
+  const nav_msgs::msg::Odometry::SharedPtr & odom,
+  double & vx,
+  double & vy,
+  bool input_in_body_frame)
 {
   if (!odom) {
     return;
@@ -695,14 +731,14 @@ void MincoMpcController::applyGravityCompensation(
   tf2::Matrix3x3(q).getRPY(roll, pitch, yaw);
   // std::cout << "Original roll: " << roll << ", pitch: " << pitch << ", yaw: " << yaw << std::endl;
   const double true_roll = roll - lidar_roll_offset_;
-  constexpr double angle_threshold = 0.05;
-  constexpr double k_gravity_x = 1.0;
+  constexpr double angle_threshold = 0.09;
+  constexpr double k_gravity_x = 3.0;
   constexpr double k_gravity_y = 20.0;
 
   double body_comp_x = 0.0;
   double body_comp_y = 0.0;
   if (std::abs(pitch) > angle_threshold) {
-    body_comp_x = k_gravity_x * std::sin(-pitch);
+    body_comp_x = k_gravity_x * std::sin(std::abs(pitch));
   }
   if (std::abs(true_roll) > angle_threshold) {
     body_comp_y = k_gravity_y * std::sin(std::abs(true_roll));
@@ -712,11 +748,17 @@ void MincoMpcController::applyGravityCompensation(
     return;
   }
 
-  const double global_comp_x = body_comp_x * std::cos(yaw) - body_comp_y * std::sin(yaw);
-  const double global_comp_y = body_comp_x * std::sin(yaw) + body_comp_y * std::cos(yaw);
-
-  vx += global_comp_x;
-  vy += global_comp_y;
+  // vx/vy 已经在 computeVelocityCommands 里按 output_in_body_frame 转过一次，
+  // 这里必须用同一坐标系叠加补偿量，否则 body 输出时会被再旋一个 yaw。
+  if (input_in_body_frame) {
+    vx += body_comp_x;
+    vy += body_comp_y;
+  } else {
+    const double global_comp_x = body_comp_x * std::cos(yaw) - body_comp_y * std::sin(yaw);
+    const double global_comp_y = body_comp_x * std::sin(yaw) + body_comp_y * std::cos(yaw);
+    vx += global_comp_x;
+    vy += global_comp_y;
+  }
 
   vx = std::clamp(vx, mpc_config_.vx_min, mpc_config_.vx_max);
   vy = std::clamp(vy, mpc_config_.vy_min, mpc_config_.vy_max);
@@ -727,6 +769,7 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
   const geometry_msgs::msg::Twist & velocity,
   nav2_core::GoalChecker * goal_checker)
 {
+  MINCO_TRACE("compute: enter");
   const bool record_perf = mpc_perf_monitor_.detailedCsvEnabled();
   const auto cycle_start = record_perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   auto node = node_.lock();
@@ -763,6 +806,7 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
     std::lock_guard<std::mutex> lk(data_mtx_);
     latest_odom = latest_odom_;
   }
+  MINCO_TRACE("compute: odom copied");
 
   // 1) 构造当前状态（基于 pose + 最新里程计速度，用于延迟补偿）
   State curr;
@@ -803,27 +847,28 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
   cmd.header.frame_id = output_in_body_frame_ ? base_frame_ : global_frame_;
 
   // Sync Nav2 success semantics: if GoalChecker says reached, output zero command immediately.
-  if (goal_checker != nullptr) {
-    geometry_msgs::msg::PoseStamped goal_pose;
-    bool has_goal_pose = false;
-    {
-      std::lock_guard<std::mutex> lk(plan_mtx_);
-      if (!global_plan_.poses.empty()) {
-        goal_pose = global_plan_.poses.back();
-        has_goal_pose = true;
-      }
-    }
+  // if (goal_checker != nullptr) {
+  //   geometry_msgs::msg::PoseStamped goal_pose;
+  //   bool has_goal_pose = false;
+  //   {
+  //     std::lock_guard<std::mutex> lk(plan_mtx_);
+  //     if (!global_plan_.poses.empty()) {
+  //       goal_pose = global_plan_.poses.back();
+  //       has_goal_pose = true;
+  //     }
+  //   }
 
-    if (has_goal_pose && goal_checker->isGoalReached(pose.pose, goal_pose.pose, velocity)) {
-      std::lock_guard<std::mutex> lk(data_mtx_);
-      has_tracked_ref_ = false;
-      latest_opt_path_.reset();
-      cmd.twist.linear.x = 0.0;
-      cmd.twist.linear.y = 0.0;
-      cmd.twist.angular.z = 0.0;
-      return finish(cmd, true, "NONE");
-    }
-  }
+  //   if (has_goal_pose && goal_checker->isGoalReached(pose.pose, goal_pose.pose, velocity)) {
+  //     std::lock_guard<std::mutex> lk(data_mtx_);
+  //     has_tracked_ref_ = false;
+  //     latest_opt_path_.reset();
+  //     cmd.twist.linear.x = 0.0;
+  //     cmd.twist.linear.y = 0.0;
+  //     cmd.twist.angular.z = 0.0;
+  //     return finish(cmd, true, "NONE");
+  //   }
+  // }
+  MINCO_TRACE("compute: goal check done");
 
   if (control_delay_compensation_ > 1e-3) {
     curr.x += curr.vx * control_delay_compensation_;
@@ -834,7 +879,9 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
 
   // 2) 构造参考序列：优先 /opt_path
   std::vector<ReferencePoint> ref;
+  MINCO_TRACE("compute: before buildRef");
   bool ok_ref = buildReferenceFromOptPath(curr, ref);
+  MINCO_TRACE("compute: after buildRef");
 
   if (!ok_ref || !solver_) {
     // 无参考则输出 0
@@ -856,13 +903,17 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
 #ifdef MINCO_DEBUG
   auto t_start = std::chrono::high_resolution_clock::now();
 #endif
+  MINCO_TRACE("compute: before solve");
   bool success = solver_->solve(curr, ref, u_global, &pred_states);
+  MINCO_TRACE("compute: after solve");
   if (perf) {
     perf->solve_time_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - solve_start).count();
   }
 
+  MINCO_TRACE("compute: before viz");
   publishVisualization(pred_states, curr);
+  MINCO_TRACE("compute: after viz");
 
 #ifdef MINCO_DEBUG
   auto t_end = std::chrono::high_resolution_clock::now();
@@ -994,6 +1045,7 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
       stop_mpc_cmd = (dist <= goal_pos_threshold);
     }
   }
+  MINCO_TRACE("compute: before cmd_vel_mpc");
   if (cmd_vel_mpc_pub_) {
     geometry_msgs::msg::Twist raw_cmd;
     raw_cmd.linear.x = stop_mpc_cmd ? 0.0 : vx;
@@ -1001,16 +1053,20 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
     raw_cmd.angular.z = stop_mpc_cmd ? 0.0 : wz;
     cmd_vel_mpc_pub_->publish(raw_cmd);
   }
-  //applyGravityCompensation(latest_odom, vx, vy);
+  MINCO_TRACE("compute: after cmd_vel_mpc");
+  // vx/vy 此时已按 output_in_body_frame_ 决定坐标系，补偿必须跟随同一坐标系。
+  //applyGravityCompensation(latest_odom, vx, vy, output_in_body_frame_);
   cmd.twist.linear.x = vx;
   cmd.twist.linear.y = vy;
   cmd.twist.angular.z = wz;
+  MINCO_TRACE("compute: done");
   return finish(cmd, true, "NONE");
 }
 
 void MincoMpcController::publishVisualization(
   const std::vector<State> & pred_path, const State & curr_state)
 {
+  MINCO_TRACE("viz: enter");
   auto node = node_.lock();
   if (!node)
     return;
@@ -1018,6 +1074,7 @@ void MincoMpcController::publishVisualization(
   rclcpp::Time now = node->now();
 
   // 1. 发布预测路径
+  MINCO_TRACE("viz: predict start");
   if (mpc_predict_path_pub_ && mpc_predict_path_pub_->get_subscription_count() > 0 && !pred_path.empty()) {
     nav_msgs::msg::Path path_msg;
     path_msg.header.stamp = now;
@@ -1037,6 +1094,7 @@ void MincoMpcController::publishVisualization(
     }
     mpc_predict_path_pub_->publish(path_msg);
   }
+  MINCO_TRACE("viz: predict done");
 
   // 2. 发布实际路径
   geometry_msgs::msg::PoseStamped ps;
@@ -1051,6 +1109,7 @@ void MincoMpcController::publishVisualization(
 
   bool publish_real_path = false;
   nav_msgs::msg::Path real_path_msg;
+  MINCO_TRACE("viz: before real path");
   {
     std::lock_guard<std::mutex> lk(real_path_mtx_);
     if (real_path_history_.empty()) {
@@ -1087,6 +1146,7 @@ void MincoMpcController::publishVisualization(
   if (publish_real_path && mpc_real_path_pub_) {
     mpc_real_path_pub_->publish(real_path_msg);
   }
+  MINCO_TRACE("viz: done");
 }
 
 }  // namespace minco_controller

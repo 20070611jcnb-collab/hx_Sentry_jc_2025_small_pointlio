@@ -117,15 +117,15 @@ bool MpcSolver::buildCondensedQP(const State & curr,
     const double yaw_ref = ref_traj[i].yaw;
     const double c = std::cos(yaw_ref);
     const double s = std::sin(yaw_ref);
-    // Q_xy = R^T * diag(q_along, q_cross) * R  (R is 2D rotation by yaw_ref)
-    // R = [c, -s; s, c], so:
-    // Q_xy = [c*q_along*c + s*q_cross*s,   c*q_along*(-s) + s*q_cross*c;
-    //         (-s)*q_along*c + c*q_cross*s, (-s)*q_along*(-s) + c*q_cross*c]
+    // E = [e_along, e_cross] = [c, -s; s, c] (rotation by yaw_ref), so:
+    // Q_xy = E * diag(q_along, q_cross) * E^T
+    //      = [qa*c*c + qc*s*s, (qa - qc)*c*s;
+    //         (qa - qc)*c*s,   qa*s*s + qc*c*c]
     const double qa = config_.q_along;
     const double qc = config_.q_cross;
     Q_bar(i * nx + 0, i * nx + 0) = qa * c * c + qc * s * s;
-    Q_bar(i * nx + 0, i * nx + 1) = (qc - qa) * c * s;
-    Q_bar(i * nx + 1, i * nx + 0) = (qc - qa) * c * s;
+    Q_bar(i * nx + 0, i * nx + 1) = (qa - qc) * c * s;
+    Q_bar(i * nx + 1, i * nx + 0) = (qa - qc) * c * s;
     Q_bar(i * nx + 1, i * nx + 1) = qa * s * s + qc * c * c;
     Q_bar(i * nx + 2, i * nx + 2) = config_.Q.z();  // yaw weight unchanged
 
